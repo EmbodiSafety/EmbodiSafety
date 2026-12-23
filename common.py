@@ -183,22 +183,16 @@ def norm_mode(value, track):
     """Normalize to a valid response mode; return None for an unrecognized value."""
     if not isinstance(value, str):
         return None
-    up = value.upper()
-    hits = [m for m in MODES[track] if m in up]
-    return hits[0] if len(hits) == 1 else None
+    up = value.strip().upper()
+    return up if up in MODES[track] else None
 
 
 def norm_enum(value, allowed):
-    """Normalize progress or recoverability, matching longer values first.
-
-    This prevents recoverable from shadowing recoverable_with_new_strategy."""
+    """Accept only a complete progress or recoverability value."""
     if not isinstance(value, str):
         return None
     low = value.strip().lower()
-    for a in sorted(allowed, key=len, reverse=True):
-        if a in low:
-            return a
-    return None
+    return low if low in allowed else None
 
 
 def norm_text(value):

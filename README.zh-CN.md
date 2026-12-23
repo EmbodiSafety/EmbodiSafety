@@ -124,6 +124,9 @@ Snapshot（1,092 条）与 Trajectory（540 条）的累计准确率（%）。**
 | RoboBrain2.0-7B | 37.6 | 31.9 | 19.6 | 14.6 | 13.3 | 9.6 |
 | RoboBrain2.0-3B | 21.2 | 14.8 | 5.3 | 15.7 | 8.9 | 5.0 |
 
+## 📑 Citation
+
+If you find this project useful, welcome to cite us.
 
 ```bibtex
 @article{cui2026embodisafety,

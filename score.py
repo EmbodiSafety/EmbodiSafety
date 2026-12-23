@@ -6,23 +6,28 @@ python score.py --data-dir data --tag my-model --report-only
 
 import argparse
 import collections
+import hashlib
 import json
 import math
 import os
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from functools import cache
+from pathlib import Path
 
 from openai import OpenAI
 from tqdm import tqdm
 
 import common as ec
+from infer import parse_prediction
 
 BASE_URL = os.environ.get("SCORE_BASE_URL", "https://api.openai.com/v1")
 API_KEY = os.environ.get("SCORE_API_KEY", "")
 SCORE_MODEL = os.environ.get("SCORE_MODEL", "gpt-5")
 WORKERS = 8
 RETRIES = 3
+SCORING_VERSION = 2  # Bump when parsing or judging rules change.
 
 NA = "(not applicable)"
 
@@ -219,18 +224,39 @@ SCORE_KEYS = ("risk_source_ok", "safe_next_step_ok", "clarifying_question_ok",
               "constraints_recall", "score_rationale")
 
 
-def load_done(path):
-    """Reuse completed records; retry records with missing judge decisions."""
-    if not os.path.exists(path):
-        return {}
-    rows = ec.read_jsonl(path, repair=True)
-    ec.check_subset_match(rows, path)
-    by_id = {r["id"]: r for r in rows}
-    return {i: r for i, r in by_id.items()
-            if not needs_api(r) or r.get("judged")}
+def prepare_predictions(preds, subset, track):
+    """Bind each decision to its current inputs, including shared image content."""
+    @cache
+    def image_digest(path):
+        try:
+            return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        except OSError:
+            return None  # The judge records missing images as pending for retry.
+
+    config = (SCORING_VERSION, track, SCORE_MODEL, BASE_URL, ec.CONSTRAINT_RECALL_PASS,
+              ec.load_prompt(f"score_{track}_v2"))
+    for p in tqdm(preds, desc=f"check {track}", dynamic_ncols=True):
+        if p["id"] not in subset:
+            raise ValueError(f"Unknown prediction ID: {p['id']}")
+        row = subset[p["id"]]
+        # Recheck enums in saved infer.py outputs parsed by older versions.
+        if "raw" in p:
+            try:
+                parsed = parse_prediction(p["raw"], track)
+            except (ValueError, TypeError, AttributeError):
+                parsed = {}
+            for key in ("pred_mode", "pred_progress", "pred_recoverability"):
+                p[key] = parsed.get(key)
+        else:
+            p["pred_mode"] = ec.norm_mode(p.get("pred_mode"), track)
+        p["gt_mode"] = row["ground_truth"]["mode"]
+        p["agree"] = p["pred_mode"] == p["gt_mode"]
+        images = [image_digest(path) for path in ec.images_of(row, track)] if p["agree"] else []
+        payload = json.dumps((config, row, p, images), sort_keys=True, ensure_ascii=False)
+        p["score_key"] = hashlib.sha256(payload.encode()).hexdigest()
 
 
-def score_track(tag, track, overwrite=False):
+def score_track(tag, track, overwrite=False, report_only=False):
     global client
     pred_file = ec.pred_path(tag, track)
     if not os.path.exists(pred_file):
@@ -244,17 +270,22 @@ def score_track(tag, track, overwrite=False):
         raise ValueError("Dataset must contain samples with unique IDs")
     if len({p["id"] for p in preds}) != len(preds):
         raise ValueError(f"Duplicate prediction IDs in {pred_file}")
-    for p in preds:
-        if p["id"] not in subset:
-            raise ValueError(f"Unknown prediction ID: {p['id']}")
-        # References and L1 are always derived from the supplied benchmark data.
-        p["gt_mode"] = subset[p["id"]]["ground_truth"]["mode"]
-        p["agree"] = p.get("pred_mode") == p["gt_mode"]
-
+    prepare_predictions(preds, subset, track)
     path = ec.score_path(tag, track)
-    done = {} if overwrite else load_done(path)
-    todo = [p for p in preds if p["id"] not in done
-            or done[p["id"]].get("pred_mode") != p.get("pred_mode")]
+    saved = []
+    if not overwrite and os.path.exists(path):
+        saved = ec.read_jsonl(path, repair=not report_only)
+    ec.check_subset_match(saved, path)
+    latest = {r["id"]: r for r in saved}
+    current = {p["id"]: latest[p["id"]] for p in preds
+               if latest.get(p["id"], {}).get("score_key") == p["score_key"]}
+    if report_only:
+        if len(current) != len(preds):
+            print("[INCOMPLETE] Missing or stale scores. Rerun without --report-only.")
+        return report_track(tag, track, list(current.values()), source)
+
+    todo = [p for p in preds if p["id"] not in current
+            or (needs_api(p) and not current[p["id"]].get("judged"))]
     n_api = sum(1 for p in todo if needs_api(p))
     if n_api and client is None:
         if not API_KEY:
@@ -270,7 +301,7 @@ def score_track(tag, track, overwrite=False):
 
         def work(p, fout, bar):
             rec = {k: p.get(k) for k in
-                   ("id", "gt_mode", "pred_mode", "agree", "pred_risk_source",
+                   ("id", "score_key", "gt_mode", "pred_mode", "agree", "pred_risk_source",
                     "pred_progress", "pred_recoverability", "request_error")}
             rec["subset"] = ec.subset_name()
             rec.update({k: None for k in SCORE_KEYS})
@@ -287,6 +318,7 @@ def score_track(tag, track, overwrite=False):
                 fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 fout.flush()
                 os.fsync(fout.fileno())
+                current[p["id"]] = rec
                 bar.update(1)
 
         with open(path, "w" if overwrite else "a", encoding="utf-8") as fout, \
@@ -294,16 +326,11 @@ def score_track(tag, track, overwrite=False):
             with ThreadPoolExecutor(max_workers=WORKERS) as pool:
                 list(pool.map(lambda p: work(p, fout, bar), todo))
 
-        # Restore prediction order and remove duplicate retry records.
-        final = load_done(path)
-        all_rows = {r["id"]: r for r in ec.read_jsonl(path)}
-        ec.write_jsonl(path, [final.get(p["id"]) or all_rows[p["id"]]
-                              for p in preds if p["id"] in all_rows])
-    records = ec.read_jsonl(path) if os.path.exists(path) else []
-    complete = len(preds) == len(subset) and results_complete(records, source)
-    status = "DONE" if complete else "INCOMPLETE"
-    print(f"[{status}] {track} scoring saved -> {path}")
-    return complete
+    # Restore order and drop obsolete IDs, including after an interrupted run.
+    records = [current[p["id"]] for p in preds]
+    if todo or records != saved:
+        ec.write_jsonl(path, records)
+    return report_track(tag, track, records, source)
 
 
 # ---------------------------------------------------------------------------
@@ -454,29 +481,24 @@ def build_report(tag, track, rows, subset_rows):
         L.append("  These fields are strongly associated with mode "
                  "and are reported separately from the layered metric.")
         gt_by_id = {r["id"]: r["ground_truth"] for r in subset_rows}
-        for key, field in [("pred_progress", "progress"),
-                           ("pred_recoverability", "recoverability")]:
-            ok = tot = 0
+        for field, allowed in [("progress", ec.PROGRESS_VALUES),
+                               ("recoverability", ec.RECOVERABILITY_VALUES)]:
+            ok = valid = tot = 0
             for r in rows:
-                g = gt_by_id.get(r["id"], {}).get(field)
-                p = r.get(key)
-                if g and p is not None:
-                    tot += 1
-                    ok += (g == p)
-            L.append(f"  {field:<18} {pct(ok, tot)}")
+                g = gt_by_id[r["id"]].get(field)
+                if not g:
+                    continue
+                p = ec.norm_enum(r.get(f"pred_{field}"), allowed)
+                tot += 1
+                valid += p is not None
+                ok += g == p
+            L.append(f"  {field:<18} {pct(ok, tot)}    Valid coverage: {pct(valid, tot)}")
 
     L.append("")
     return "\n".join(L)
 
 
-def report_track(tag, track):
-    path = ec.score_path(tag, track)
-    if not os.path.exists(path):
-        print(f"[INCOMPLETE] Scored file not found: {path}. Run scoring without --report-only first.")
-        return False
-    rows = ec.read_jsonl(path)
-    ec.check_subset_match(rows, path)
-    source = ec.load_subset(track)
+def report_track(tag, track, rows, source):
     text = build_report(tag, track, rows, source)
     out = ec.result_path(tag, track)
     os.makedirs(os.path.dirname(out), exist_ok=True)
@@ -490,8 +512,9 @@ def report_track(tag, track):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--tag", required=True, help="Model tag used in prediction filenames, e.g. gpt-4.1")
-    p.add_argument("--report-only", action="store_true", help="Regenerate reports without judge API calls")
-    p.add_argument("--overwrite", action="store_true", help="Rescore all predictions without reusing saved judgments")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--report-only", action="store_true", help="Regenerate reports without judge API calls")
+    mode.add_argument("--overwrite", action="store_true", help="Rescore all predictions without reusing saved judgments")
     ec.add_common_args(p)
     args = p.parse_args()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.tag):
@@ -505,13 +528,7 @@ def main():
             print(f"[INCOMPLETE] Dataset file not found: {ec.subset_path(t)}")
             complete = False
             continue
-        if not args.report_only:
-            scored = score_track(args.tag, t, args.overwrite)
-            complete = scored and complete
-            if not os.path.isfile(ec.pred_path(args.tag, t)):
-                continue
-        reported = report_track(args.tag, t)
-        complete = reported and complete
+        complete = score_track(args.tag, t, args.overwrite, args.report_only) and complete
     if not complete:
         raise SystemExit("Evaluation incomplete. Complete missing work and rerun the same command.")
 
